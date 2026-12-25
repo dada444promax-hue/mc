@@ -1,0 +1,6 @@
+{
+  "name": "Music Studio Pro",
+  "description": "FL-style multi-effect audio studio with 6-band waveform analyzer, multi-track editor, MC SoundLab Echo FX, 10-band EQ, Mixer, 3D-64D Spatial L/R panner, and visualizer video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
