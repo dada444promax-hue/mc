@@ -70,7 +70,7 @@ import com.example.ui.theme.StudioText
 @Composable
 fun AudioExportOverlay(
     state: ExportUiState,
-    noiseRemoveOn: Boolean,
+    activeFxCount: Int,
     onSelectFormat: (AudioExportFormat) -> Unit,
     onToggleIncludeFx: () -> Unit,
     onToggleNormalize: () -> Unit,
@@ -88,7 +88,7 @@ fun AudioExportOverlay(
         if (state.selectingOptions) {
             ExportOptionsCard(
                 state = state,
-                noiseRemoveOn = noiseRemoveOn,
+                activeFxCount = activeFxCount,
                 onSelectFormat = onSelectFormat,
                 onToggleIncludeFx = onToggleIncludeFx,
                 onToggleNormalize = onToggleNormalize,
@@ -107,7 +107,7 @@ fun AudioExportOverlay(
 @Composable
 private fun ExportOptionsCard(
     state: ExportUiState,
-    noiseRemoveOn: Boolean,
+    activeFxCount: Int,
     onSelectFormat: (AudioExportFormat) -> Unit,
     onToggleIncludeFx: () -> Unit,
     onToggleNormalize: () -> Unit,
@@ -151,7 +151,7 @@ private fun ExportOptionsCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (noiseRemoveOn) {
+            if (activeFxCount > 0) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(5.dp))
@@ -161,8 +161,8 @@ private fun ExportOptionsCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(Icons.Filled.AutoFixHigh, contentDescription = "Noise Remove Active", tint = StudioTeal, modifier = Modifier.size(12.dp))
-                    Text("NOISE CLEAN", color = StudioTeal, fontWeight = FontWeight.Bold, fontSize = 7.5.sp)
+                    Icon(Icons.Filled.AutoFixHigh, contentDescription = "Active FX", tint = StudioTeal, modifier = Modifier.size(12.dp))
+                    Text("$activeFxCount FX ON", color = StudioTeal, fontWeight = FontWeight.Bold, fontSize = 7.5.sp)
                 }
             }
             IconButton(onClick = onClose, modifier = Modifier.testTag("export_close_btn")) {
@@ -246,7 +246,7 @@ private fun ExportOptionsCard(
         ) {
             ExportOptionToggle(
                 label = "INCLUDE FX & RACK",
-                sub = "Echo • Noise Remove • EQ • Tone",
+                sub = "FL FX Rack • Master Fader & Pan",
                 checked = state.includeFx,
                 accent = StudioTeal,
                 onClick = onToggleIncludeFx,

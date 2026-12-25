@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sin
@@ -19,10 +20,7 @@ import kotlin.math.sqrt
 
 data class MeterSnapshot(
     val left: Float = 0f,
-    val right: Float = 0f,
-    val echoIn: Float = 0f,
-    val echoOut: Float = 0f,
-    val scope: FloatArray = FloatArray(128)
+    val right: Float = 0f
 )
 
 class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
@@ -33,10 +31,8 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
     @Volatile var editTracks: List<EditTrack> = emptyList()
     @Volatile var mixerOn: Boolean = true
     @Volatile var mixerMaster: Float = 10f
-    @Volatile var echoState: EchoFxState = EchoFxState()
-    @Volatile var panSettings: PanSettings = PanSettings()
-    @Volatile var masterRack: MasterRackState = MasterRackState()
-    @Volatile var vocalState: VocalStudioState = VocalStudioState()
+    @Volatile var masterChannel: MasterChannelState = MasterChannelState()
+    @Volatile var fxSlots: List<FlFxSlot> = emptyList()
     @Volatile var bpm: Int = 120
     @Volatile var metronomeOn: Boolean = false
     @Volatile var monitorOn: Boolean = false
@@ -51,13 +47,10 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
     @Volatile var recDurationSec: Double = 0.0
         private set
 
-    // Live metering
     @Volatile private var vuL = 0f
     @Volatile private var vuR = 0f
-    private val echoBus = EchoFxBus(sampleRate)
-    private val panProcessor = SpatialPanProcessor(sampleRate)
-    private val vocalProc = VocalStudioProcessor(sampleRate)
-    private val masterRackProc = MasterRackProcessor(sampleRate)
+
+    private val fxRack = FlFxRackProcessor(sampleRate)
     private val homeBandFilter = BiquadFilter()
     private val clipEqMap = ConcurrentHashMap<String, TenBandEqProcessor>()
 
@@ -66,6 +59,7 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
 
     private var recordThread: Thread? = null
     private val recFlag = AtomicBoolean(false)
+    private val recLock = Any()
     private var liveRecBands: Array<LiveBandStats> = Array(6) { LiveBandStats() }
     private var liveRecPeaks = mutableListOf<Float>()
 
@@ -86,11 +80,16 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
     fun clearBuffers() {
         bufferMap.clear()
         clipEqMap.clear()
+        fxRack.reset()
         homeBuffer = null
     }
 
     fun removeUnusedBuffers(usedIds: Set<String>) {
         bufferMap.keys.retainAll(usedIds)
+    }
+
+    fun retainFxSlots(validIds: Set<String>) {
+        fxRack.retainSlots(validIds)
     }
 
     fun getAllBuffers(): Map<String, AudioBuffer> = bufferMap.toMap()
@@ -100,20 +99,9 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
             tr.clips.maxOfOrNull { it.startSec + it.lengthSec } ?: 0.0
         } ?: 0.0
 
-    fun getMeterSnapshot(): MeterSnapshot {
-        val ring = FloatArray(128)
-        val wIdx = echoBus.scopeWriteIdx
-        for (i in 0 until 128) {
-            ring[i] = echoBus.scopeRing[(wIdx + i) and 127]
-        }
-        return MeterSnapshot(
-            left = vuL,
-            right = vuR,
-            echoIn = echoBus.inPeak,
-            echoOut = echoBus.outPeak,
-            scope = ring
-        )
-    }
+    fun getMeterSnapshot(): MeterSnapshot = MeterSnapshot(left = vuL, right = vuR)
+
+    fun getFxMeter(slotId: String): FlFxMeterSnapshot = fxRack.snapshotMeter(slotId)
 
     fun startPlayback(editMode: Boolean, fromSec: Double, onFinish: () -> Unit) {
         stopPlayback()
@@ -123,10 +111,7 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
         if (duration <= 0.01) return
         if (positionSec >= duration - 0.05) positionSec = 0.0
 
-        echoBus.reset()
-        panProcessor.reset()
-        vocalProc.reset()
-        masterRackProc.reset()
+        fxRack.reset()
         homeBandFilter.reset()
         lastHomeBand = -1
         metLastBeat = -1
@@ -136,42 +121,49 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
         isPlaying = true
 
         playbackThread = Thread {
-            val minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(4096)
-            val blockFrames = 512
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build()
-                )
-                .setBufferSizeInBytes(max(minBuf, blockFrames * 8))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-
-            val shortBuf = ShortArray(blockFrames * 2)
-            val mixL = FloatArray(blockFrames)
-            val mixR = FloatArray(blockFrames)
-            val eqPair = FloatArray(2)
-            val echoPair = FloatArray(2)
-            val panPair = FloatArray(2)
-
-            var framePos = (positionSec * sampleRate).toLong()
+            var track: AudioTrack? = null
             var finishedNaturally = false
-
             try {
-                track.play()
+                val rawMin = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val minBuf = if (rawMin > 0) rawMin else 8192
+                val blockFrames = 512
+                val built = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(max(minBuf, blockFrames * 8))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                if (built.state != AudioTrack.STATE_INITIALIZED) {
+                    try { built.release() } catch (_: Exception) {}
+                    return@Thread
+                }
+                track = built
+
+                val shortBuf = ShortArray(blockFrames * 2)
+                val mixL = FloatArray(blockFrames)
+                val mixR = FloatArray(blockFrames)
+                val eqPair = FloatArray(2)
+                val fxPair = FloatArray(2)
+
+                var framePos = (positionSec * sampleRate).toLong()
+                built.play()
+
                 while (playFlag.get()) {
                     val curTracks = editTracks
                     val curDur = if (editMode) getEditEndSec() else (homeBuffer?.duration ?: 0.0)
@@ -197,9 +189,10 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                                 lastHomeBand = bIdx
                             }
                             val useFilter = STUDIO_BANDS.getOrNull(bIdx)?.filterType != null
+                            val maxF = hb.frameCount
                             for (i in 0 until blockFrames) {
                                 val fi = (framePos + i).toInt()
-                                if (fi < hb.frameCount) {
+                                if (fi in 0 until maxF) {
                                     val l = hb.left[fi]
                                     val r = hb.right[fi]
                                     if (useFilter) {
@@ -218,6 +211,9 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                         for (tr in curTracks) {
                             val tg = getTrackGain(tr, curTracks, curMixOn)
                             if (tg <= 0.0001f) continue
+                            val trPan = tr.pan.coerceIn(-1f, 1f)
+                            val trPanL = cos((trPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+                            val trPanR = sin((trPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
                             for (clip in tr.clips) {
                                 val buf = bufferMap[clip.bufferId] ?: continue
                                 val cStart = (clip.startSec * sampleRate).toLong()
@@ -226,14 +222,15 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                                 val cOff = (clip.offsetSec * sampleRate).toLong()
                                 val eqProc = clipEqMap.getOrPut(clip.id) { TenBandEqProcessor(sampleRate) }
                                 val cGain = clip.volume * tg * mGain
+                                val bufLen = buf.frameCount
                                 for (i in 0 until blockFrames) {
                                     val globalF = framePos + i
                                     if (globalF in cStart until cEnd) {
                                         val srcIdx = (cOff + (globalF - cStart)).toInt()
-                                        if (srcIdx in 0 until buf.frameCount) {
+                                        if (srcIdx in 0 until bufLen) {
                                             eqProc.processStereo(buf.left[srcIdx], buf.right[srcIdx], clip.eq, eqPair)
-                                            mixL[i] += eqPair[0] * cGain
-                                            mixR[i] += eqPair[1] * cGain
+                                            mixL[i] += eqPair[0] * cGain * trPanL
+                                            mixR[i] += eqPair[1] * cGain * trPanR
                                         }
                                     }
                                 }
@@ -241,47 +238,23 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                         }
                     }
 
-                    var pkL = 0f
-                    var pkR = 0f
-                    val curEcho = echoState
-                    val curPan = panSettings
-                    val curRack = masterRack
-                    val curVocal = vocalState
+                    val curSlots = fxSlots
+                    val curMaster = masterChannel
                     val curBpm = bpm
                     val curMet = metronomeOn
-                    val fxSendScale = (curRack.fxSend / 100f).coerceIn(0f, 1.5f)
-                    val vocalPair = FloatArray(2)
-                    val rackPair = FloatArray(2)
+                    val masterGain = if (curMaster.muted) 0f else levelToGain(curMaster.volumeLevel) * curMaster.inputGainKnob
+                    val mPan = curMaster.panKnob.coerceIn(-1f, 1f)
+                    val mPanL = cos((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+                    val mPanR = sin((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+
+                    var pkL = 0f
+                    var pkR = 0f
 
                     for (i in 0 until blockFrames) {
                         val tSec = (framePos + i).toDouble() / sampleRate
-                        var outL = mixL[i]
-                        var outR = mixR[i]
-
-                        // Silky Vocal Beautification Chain (works on both Home & Edit audio)
-                        if (curVocal.on) {
-                            vocalProc.processStereo(outL, outR, curVocal, vocalPair)
-                            outL = vocalPair[0]
-                            outR = vocalPair[1]
-                        }
-
-                        if (editMode) {
-                            echoBus.processFrame(outL, outR, curEcho, curBpm, echoPair)
-                            val fxL = outL + (echoPair[0] - outL) * fxSendScale
-                            val fxR = outR + (echoPair[1] - outR) * fxSendScale
-                            panProcessor.processFrame(fxL, fxR, curPan, tSec, panPair)
-                            outL = panPair[0]
-                            outR = panPair[1]
-                        } else {
-                            // Keep echo meter active with home signal preview
-                            echoBus.inPeak = max(echoBus.inPeak * 0.9995f, max(abs(outL), abs(outR)))
-                            echoBus.outPeak = echoBus.inPeak
-                        }
-
-                        // Apply FL-style Master Rack (Noise Remove, Tone EQ, Bass Boost, Stereo Width, Comp, Volume, Limiter)
-                        masterRackProc.processFrame(outL, outR, curRack, rackPair)
-                        outL = rackPair[0]
-                        outR = rackPair[1]
+                        fxRack.processFrame(mixL[i], mixR[i], curSlots, curBpm, tSec, fxPair)
+                        var outL = fxPair[0] * masterGain * mPanL
+                        var outR = fxPair[1] * masterGain * mPanR
 
                         if (curMet) {
                             val click = nextMetronomeSample(tSec, curBpm)
@@ -289,10 +262,12 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                             outR += click
                         }
 
-                        val limL = if (curRack.limiterOn) softLimit(outL, 0.9f) else outL.coerceIn(-1f, 1f)
-                        val limR = if (curRack.limiterOn) softLimit(outR, 0.9f) else outR.coerceIn(-1f, 1f)
-                        if (abs(limL) > pkL) pkL = abs(limL)
-                        if (abs(limR) > pkR) pkR = abs(limR)
+                        val limL = softLimit(outL, 0.94f)
+                        val limR = softLimit(outR, 0.94f)
+                        val al = abs(limL)
+                        val ar = abs(limR)
+                        if (al > pkL) pkL = al
+                        if (ar > pkR) pkR = ar
 
                         shortBuf[i * 2] = (limL.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                         shortBuf[i * 2 + 1] = (limR.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
@@ -301,23 +276,21 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                     vuL = if (pkL > vuL) pkL else max(pkL, vuL * 0.86f)
                     vuR = if (pkR > vuR) pkR else max(pkR, vuR * 0.86f)
 
-                    track.write(shortBuf, 0, blockFrames * 2)
+                    val written = built.write(shortBuf, 0, blockFrames * 2)
+                    if (written < 0) break
                     framePos += blockFrames
                     positionSec = framePos.toDouble() / sampleRate
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             } finally {
-                try {
-                    track.stop()
-                    track.release()
-                } catch (_: Exception) {
-                }
+                try { track?.stop() } catch (_: Exception) {}
+                try { track?.release() } catch (_: Exception) {}
                 isPlaying = false
                 playFlag.set(false)
                 vuL = 0f; vuR = 0f
                 if (finishedNaturally) {
                     positionSec = 0.0
-                    onFinish()
+                    try { onFinish() } catch (_: Exception) {}
                 }
             }
         }.apply {
@@ -349,10 +322,7 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
         isPlaying = false
         playbackThread?.let { t ->
             if (t != Thread.currentThread()) {
-                try {
-                    t.join(250)
-                } catch (_: InterruptedException) {
-                }
+                try { t.join(250) } catch (_: InterruptedException) {}
             }
         }
         playbackThread = null
@@ -377,11 +347,16 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
         if (isRecording) return false
         stopPlayback()
 
-        val minBuf = AudioRecord.getMinBufferSize(
+        val rawMin = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
+        )
+        if (rawMin <= 0) {
+            onError("MICROPHONE UNAVAILABLE")
+            return false
+        }
+        val bufBytes = (rawMin * 2).coerceAtLeast(8192)
 
         val recorder = try {
             AudioRecord(
@@ -389,30 +364,31 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
+                bufBytes
             )
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             onError("MICROPHONE UNAVAILABLE")
             return false
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+            try { recorder.release() } catch (_: Exception) {}
             onError("MICROPHONE PERMISSION REQUIRED")
             return false
         }
 
-        liveRecBands = Array(6) { LiveBandStats() }
-        liveRecPeaks = mutableListOf()
+        synchronized(recLock) {
+            liveRecBands = Array(6) { LiveBandStats() }
+            liveRecPeaks = mutableListOf()
+        }
         recDurationSec = 0.0
         recFlag.set(true)
         isRecording = true
 
         val chunks = ArrayList<FloatArray>()
+        val maxSamples = sampleRate.toLong() * 60L * 6L // 6-minute safe memory cap
         recordThread = Thread {
             val enhancer = MicEnhancer(sampleRate)
-            val recNoiseReducer = NoiseReducer(sampleRate)
-            val nrPair = FloatArray(2)
             val lp = FloatArray(6)
             val alphas = floatArrayOf(250f, 500f, 1800f, 2500f, 3500f, 5000f)
                 .map { (1.0 - exp(-2.0 * PI * it / sampleRate)).toFloat() }
@@ -435,70 +411,75 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                 if (monitorOn) {
                     val mMin = AudioTrack.getMinBufferSize(
                         sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-                    ).coerceAtLeast(4096)
-                    monitorTrack = AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setSampleRate(sampleRate)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(mMin)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build().apply { play() }
+                    )
+                    if (mMin > 0) {
+                        monitorTrack = try {
+                            AudioTrack.Builder()
+                                .setAudioAttributes(
+                                    AudioAttributes.Builder()
+                                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                        .build()
+                                )
+                                .setAudioFormat(
+                                    AudioFormat.Builder()
+                                        .setSampleRate(sampleRate)
+                                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                        .build()
+                                )
+                                .setBufferSizeInBytes(max(mMin, 4096))
+                                .setTransferMode(AudioTrack.MODE_STREAM)
+                                .build().apply {
+                                    if (state == AudioTrack.STATE_INITIALIZED) play()
+                                }
+                        } catch (_: Throwable) { null }
+                    }
                 }
 
-                while (recFlag.get()) {
+                while (recFlag.get() && totalSamples < maxSamples) {
                     val n = recorder.read(readBuf, 0, readBuf.size)
-                    if (n <= 0) continue
+                    if (n <= 0) {
+                        if (n < 0) break
+                        continue
+                    }
                     val flt = FloatArray(n)
-                    val curRack = masterRack
                     var pk = 0f
-                    for (i in 0 until n) {
-                        val raw = readBuf[i] / 32768f
-                        var s = enhancer.processSample(raw)
-                        if (curRack.noiseRemoveOn) {
-                            recNoiseReducer.processStereo(s, s, curRack.noiseRemoveStrength, nrPair)
-                            s = nrPair[0]
-                        }
-                        flt[i] = s
-                        val av = abs(s)
-                        if (av > pk) pk = av
+                    synchronized(recLock) {
+                        for (i in 0 until n) {
+                            val s = enhancer.processSample(readBuf[i] / 32768f)
+                            flt[i] = s
+                            val av = abs(s)
+                            if (av > pk) pk = av
 
-                        for (k in 0 until 6) lp[k] += alphas[k] * (s - lp[k])
-                        bv[0] = s
-                        bv[1] = lp[0]
-                        bv[2] = s - lp[3]
-                        bv[3] = s - lp[5]
-                        bv[4] = lp[2] - lp[1]
-                        bv[5] = s - lp[4]
-                        for (k in 0 until 6) liveRecBands[k].accumulate(bv[k])
-                        cn++
-                        acc += 1.0
-                        if (acc >= spc) {
-                            acc -= spc
-                            for (k in 0 until 6) liveRecBands[k].flush(cn)
-                            cn = 0
-                        }
+                            for (k in 0 until 6) lp[k] += alphas[k] * (s - lp[k])
+                            bv[0] = s
+                            bv[1] = lp[0]
+                            bv[2] = s - lp[3]
+                            bv[3] = s - lp[5]
+                            bv[4] = lp[2] - lp[1]
+                            bv[5] = s - lp[4]
+                            for (k in 0 until 6) liveRecBands[k].accumulate(bv[k])
+                            cn++
+                            acc += 1.0
+                            if (acc >= spc) {
+                                acc -= spc
+                                for (k in 0 until 6) liveRecBands[k].flush(cn)
+                                cn = 0
+                            }
 
-                        if (av > editPeak) editPeak = av
-                        if (++editCnt >= editBlk) {
-                            liveRecPeaks.add(editPeak)
-                            editPeak = 0f
-                            editCnt = 0
-                        }
+                            if (av > editPeak) editPeak = av
+                            if (++editCnt >= editBlk) {
+                                liveRecPeaks.add(editPeak)
+                                editPeak = 0f
+                                editCnt = 0
+                            }
 
-                        if (monitorOn) {
-                            val ms = (s.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            monBuf[i * 2] = ms
-                            monBuf[i * 2 + 1] = ms
+                            if (monitorOn && i * 2 + 1 < monBuf.size) {
+                                val ms = (s.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                monBuf[i * 2] = ms
+                                monBuf[i * 2 + 1] = ms
+                            }
                         }
                     }
                     chunks.add(flt)
@@ -507,26 +488,32 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
                     vuL = pk
                     vuR = pk
 
-                    if (monitorOn && monitorTrack != null) {
-                        monitorTrack.write(monBuf, 0, n * 2)
+                    if (monitorOn && monitorTrack != null && n * 2 <= monBuf.size) {
+                        try { monitorTrack.write(monBuf, 0, n * 2) } catch (_: Exception) {}
                     }
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiMs > 85L) {
+                    if (now - lastUiMs > 90L) {
                         lastUiMs = now
-                        val bp = liveRecBands.map { it.toBandPeaks() }
-                        val ep = liveRecPeaks.toFloatArray()
-                        onLiveUpdate(bp, ep, recDurationSec)
+                        val bp: List<BandPeaks>
+                        val ep: FloatArray
+                        synchronized(recLock) {
+                            bp = liveRecBands.map { it.toBandPeaks() }
+                            ep = liveRecPeaks.toFloatArray()
+                        }
+                        try { onLiveUpdate(bp, ep, recDurationSec) } catch (_: Exception) {}
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             } finally {
                 try { recorder.stop() } catch (_: Exception) {}
-                recorder.release()
-                try { monitorTrack?.stop(); monitorTrack?.release() } catch (_: Exception) {}
+                try { recorder.release() } catch (_: Exception) {}
+                try { monitorTrack?.stop() } catch (_: Exception) {}
+                try { monitorTrack?.release() } catch (_: Exception) {}
                 vuL = 0f; vuR = 0f
                 lastRecordedChunks = chunks
                 lastRecordedLength = totalSamples.toInt()
+                isRecording = false
             }
         }.apply {
             name = "StudioRecordThread"
@@ -539,11 +526,11 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
     @Volatile private var lastRecordedLength: Int = 0
 
     fun stopRecording(): AudioBuffer? {
-        if (!isRecording) return null
+        if (!isRecording && recordThread == null) return null
         recFlag.set(false)
         isRecording = false
         recordThread?.let {
-            try { it.join(600) } catch (_: InterruptedException) {}
+            try { it.join(700) } catch (_: InterruptedException) {}
         }
         recordThread = null
 
@@ -553,107 +540,103 @@ class StudioAudioEngine(private val sampleRate: Int = STUDIO_SAMPLE_RATE) {
             lastRecordedLength = 0
             return null
         }
-        val data = FloatArray(len)
-        var offset = 0
-        for (c in lastRecordedChunks) {
-            val copyLen = c.size.coerceAtMost(len - offset)
-            if (copyLen > 0) {
-                System.arraycopy(c, 0, data, offset, copyLen)
-                offset += copyLen
+        return try {
+            val data = FloatArray(len)
+            var offset = 0
+            for (c in lastRecordedChunks) {
+                val copyLen = c.size.coerceAtMost(len - offset)
+                if (copyLen > 0) {
+                    System.arraycopy(c, 0, data, offset, copyLen)
+                    offset += copyLen
+                }
             }
+            lastRecordedChunks = emptyList()
+            lastRecordedLength = 0
+            val buf = AudioBuffer(
+                id = "rec_" + UUID.randomUUID().toString().take(8),
+                sampleRate = sampleRate,
+                left = data.copyOf(),
+                right = data.copyOf()
+            )
+            putBuffer(buf)
+            buf
+        } catch (_: OutOfMemoryError) {
+            lastRecordedChunks = emptyList()
+            lastRecordedLength = 0
+            null
         }
-        lastRecordedChunks = emptyList()
-        lastRecordedLength = 0
-
-        val buf = AudioBuffer(
-            id = "rec_" + UUID.randomUUID().toString().take(8),
-            sampleRate = sampleRate,
-            left = data.copyOf(),
-            right = data.copyOf()
-        )
-        putBuffer(buf)
-        return buf
     }
 
-    /**
-     * Offline mixdown render of the multi-track edit timeline (including EQ, Mixer, Echo FX & L/R Pan).
-     */
     fun renderMixdown(
         tracks: List<EditTrack>,
         mixOn: Boolean,
         mixMaster: Float,
-        echo: EchoFxState,
-        pan: PanSettings,
+        slots: List<FlFxSlot>,
+        master: MasterChannelState,
         curBpm: Int
     ): AudioBuffer? {
         val endSec = tracks.maxOfOrNull { tr ->
             tr.clips.maxOfOrNull { it.startSec + it.lengthSec } ?: 0.0
         } ?: 0.0
         if (endSec <= 0.05) return null
-        val tailSec = 2.0
-        val totalFrames = ceil((endSec + tailSec) * sampleRate).toInt().coerceAtLeast(1)
-        val outL = FloatArray(totalFrames)
-        val outR = FloatArray(totalFrames)
+        return try {
+            val tailSec = 1.5
+            val maxFrames = sampleRate * 60 * 8
+            val totalFrames = ceil((endSec + tailSec) * sampleRate).toInt().coerceIn(1, maxFrames)
+            val outL = FloatArray(totalFrames)
+            val outR = FloatArray(totalFrames)
 
-        val mGain = if (mixOn) levelToGain(mixMaster) else 1f
-        val eqPair = FloatArray(2)
+            val mGain = if (mixOn) levelToGain(mixMaster) else 1f
+            val eqPair = FloatArray(2)
 
-        for (tr in tracks) {
-            val tg = getTrackGain(tr, tracks, mixOn)
-            if (tg <= 0.0001f) continue
-            for (clip in tr.clips) {
-                val buf = bufferMap[clip.bufferId] ?: continue
-                val cStart = (clip.startSec * sampleRate).toInt().coerceAtLeast(0)
-                val cLen = (clip.lengthSec * sampleRate).toInt().coerceAtLeast(0)
-                val cOff = (clip.offsetSec * sampleRate).toInt().coerceAtLeast(0)
-                val eqProc = TenBandEqProcessor(sampleRate)
-                val cGain = clip.volume * tg * mGain
-                for (i in 0 until cLen) {
-                    val dst = cStart + i
-                    val src = cOff + i
-                    if (dst >= totalFrames || src >= buf.frameCount) break
-                    eqProc.processStereo(buf.left[src], buf.right[src], clip.eq, eqPair)
-                    outL[dst] += eqPair[0] * cGain
-                    outR[dst] += eqPair[1] * cGain
+            for (tr in tracks) {
+                val tg = getTrackGain(tr, tracks, mixOn)
+                if (tg <= 0.0001f) continue
+                val trPan = tr.pan.coerceIn(-1f, 1f)
+                val trPanL = cos((trPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+                val trPanR = sin((trPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+                for (clip in tr.clips) {
+                    val buf = bufferMap[clip.bufferId] ?: continue
+                    val cStart = (clip.startSec * sampleRate).toInt().coerceAtLeast(0)
+                    val cLen = (clip.lengthSec * sampleRate).toInt().coerceAtLeast(0)
+                    val cOff = (clip.offsetSec * sampleRate).toInt().coerceAtLeast(0)
+                    val eqProc = TenBandEqProcessor(sampleRate)
+                    val cGain = clip.volume * tg * mGain
+                    val bufLen = buf.frameCount
+                    for (i in 0 until cLen) {
+                        val dst = cStart + i
+                        val src = cOff + i
+                        if (dst >= totalFrames || src >= bufLen) break
+                        eqProc.processStereo(buf.left[src], buf.right[src], clip.eq, eqPair)
+                        outL[dst] += eqPair[0] * cGain * trPanL
+                        outR[dst] += eqPair[1] * cGain * trPanR
+                    }
                 }
             }
-        }
 
-        val fx = EchoFxBus(sampleRate)
-        val pp = SpatialPanProcessor(sampleRate)
-        val vp = VocalStudioProcessor(sampleRate)
-        val rackProc = MasterRackProcessor(sampleRate)
-        val curRack = masterRack
-        val curVocal = vocalState
-        val fxSendScale = (curRack.fxSend / 100f).coerceIn(0f, 1.5f)
-        val vpPair = FloatArray(2)
-        val fxPair = FloatArray(2)
-        val panPair = FloatArray(2)
-        val rackPair = FloatArray(2)
-        for (i in 0 until totalFrames) {
-            val tSec = i.toDouble() / sampleRate
-            var sigL = outL[i]
-            var sigR = outR[i]
-            if (curVocal.on) {
-                vp.processStereo(sigL, sigR, curVocal, vpPair)
-                sigL = vpPair[0]
-                sigR = vpPair[1]
+            val rack = FlFxRackProcessor(sampleRate)
+            val fxPair = FloatArray(2)
+            val masterGain = if (master.muted) 0f else levelToGain(master.volumeLevel) * master.inputGainKnob
+            val mPan = master.panKnob.coerceIn(-1f, 1f)
+            val mPanL = cos((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+            val mPanR = sin((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+
+            for (i in 0 until totalFrames) {
+                val tSec = i.toDouble() / sampleRate
+                rack.processFrame(outL[i], outR[i], slots, curBpm, tSec, fxPair)
+                outL[i] = softLimit(fxPair[0] * masterGain * mPanL, 0.94f)
+                outR[i] = softLimit(fxPair[1] * masterGain * mPanR, 0.94f)
             }
-            fx.processFrame(sigL, sigR, echo, curBpm, fxPair)
-            val fxL = sigL + (fxPair[0] - sigL) * fxSendScale
-            val fxR = sigR + (fxPair[1] - sigR) * fxSendScale
-            pp.processFrame(fxL, fxR, pan, tSec, panPair)
-            rackProc.processFrame(panPair[0], panPair[1], curRack, rackPair)
-            outL[i] = if (curRack.limiterOn) softLimit(rackPair[0], 0.9f) else rackPair[0]
-            outR[i] = if (curRack.limiterOn) softLimit(rackPair[1], 0.9f) else rackPair[1]
-        }
 
-        return AudioBuffer(
-            id = "mix_" + UUID.randomUUID().toString().take(8),
-            sampleRate = sampleRate,
-            left = outL,
-            right = outR
-        ).also { putBuffer(it) }
+            AudioBuffer(
+                id = "mix_" + UUID.randomUUID().toString().take(8),
+                sampleRate = sampleRate,
+                left = outL,
+                right = outR
+            ).also { putBuffer(it) }
+        } catch (_: OutOfMemoryError) {
+            null
+        }
     }
 
     fun release() {
@@ -672,6 +655,7 @@ private class LiveBandStats {
     var gmax = 1e-5f
 
     fun accumulate(x: Float) {
+        if (!x.isFinite()) return
         if (x < lo) lo = x
         if (x > hi) hi = x
         sq += x * x

@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.HorizontalDivider
@@ -99,6 +100,7 @@ import com.example.audio.AnalysisResult
 import com.example.audio.BandDef
 import com.example.audio.BandPeaks
 import com.example.audio.HOME_PPS
+import com.example.audio.MasterChannelState
 import com.example.audio.STUDIO_BANDS
 import com.example.audio.StudioPage
 import com.example.audio.formatMmSs
@@ -136,29 +138,15 @@ import kotlin.math.sqrt
 fun ChannelRackSidebar(
     uiState: StudioUiState,
     onImportClick: () -> Unit,
+    onPickVideoClick: () -> Unit,
     onNewProjectClick: () -> Unit,
-    onOpenFaderPanel: () -> Unit,
-    onOpenVocalStudio: () -> Unit,
-    onToggleNoiseRemove: () -> Unit,
-    onToggleComp: () -> Unit,
-    onToggleLimiter: () -> Unit,
-    onToggleBassBoost: () -> Unit,
-    onToggleStereoEnhance: () -> Unit,
-    onToggleMute: () -> Unit,
-    onQuickVocalWarm: () -> Unit,
-    onQuickVocalClarity: () -> Unit,
-    onQuickVocalDeEss: () -> Unit,
-    onQuickVocalAir: () -> Unit,
-    onNormalizeAudio: () -> Unit,
-    onFadeIn: () -> Unit,
-    onFadeOut: () -> Unit,
-    onApplyCleanNoise: () -> Unit,
-    onReverseAudio: () -> Unit,
+    onMasterChange: (MasterChannelState) -> Unit,
+    onOpenFxMenu: () -> Unit,
+    onOpenFxSlot: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val rack = uiState.masterRack
-    val vocal = uiState.vocalState
-    val volDb = levelToDb(rack.volumeLevel)
+    val master = uiState.masterChannel
+    val volDb = levelToDb(master.volumeLevel)
 
     Column(
         modifier = modifier
@@ -181,7 +169,7 @@ fun ChannelRackSidebar(
                 maxLines = 1
             )
             Text(
-                text = "FL-STYLE MULTI EFFECT",
+                text = "FL-STYLE FX STUDIO",
                 color = StudioMuted,
                 fontSize = 6.8.sp,
                 letterSpacing = 0.6.sp,
@@ -198,7 +186,7 @@ fun ChannelRackSidebar(
                 .background(StudioPanel2)
                 .border(1.dp, StudioBorderLight, RoundedCornerShape(6.dp))
                 .clickable { onImportClick() }
-                .padding(vertical = 8.dp, horizontal = 4.dp)
+                .padding(vertical = 7.dp, horizontal = 4.dp)
                 .testTag("import_audio_button"),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -206,274 +194,201 @@ fun ChannelRackSidebar(
                 Icons.Filled.CloudUpload,
                 contentDescription = "Import Audio",
                 tint = StudioOrange,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                "IMPORT AUDIO",
-                color = StudioText,
-                fontWeight = FontWeight.Bold,
-                fontSize = 8.5.sp,
-                letterSpacing = 0.5.sp
-            )
-            Text(
-                "MP3 • WAV • M4A • AAC",
-                color = StudioMuted,
-                fontSize = 6.2.sp,
-                maxLines = 1
-            )
+            Text("IMPORT AUDIO", color = StudioText, fontWeight = FontWeight.Bold, fontSize = 8.2.sp, letterSpacing = 0.5.sp)
+            Text("MP3 • WAV • M4A • AAC", color = StudioMuted, fontSize = 6.sp, maxLines = 1)
+        }
+
+        // Dedicated Video -> Audio Button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(StudioTeal.copy(alpha = 0.14f))
+                .border(1.dp, StudioTeal.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                .clickable { onPickVideoClick() }
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("video_to_audio_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)
+        ) {
+            Icon(Icons.Filled.VideoLibrary, contentDescription = "Video to Audio", tint = StudioTeal, modifier = Modifier.size(14.dp))
+            Text("VIDEO → AUDIO", color = StudioTeal, fontWeight = FontWeight.Bold, fontSize = 7.5.sp)
         }
 
         Text(
             text = uiState.fileName,
             color = StudioOrange,
-            fontSize = 8.sp,
+            fontSize = 7.8.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
 
         SidebarInfoRow("STATUS", uiState.statusText)
         SidebarInfoRow("LEN / POS", "${formatMmSs(uiState.homeDurationSec)} / ${formatMmSs(uiState.homePositionSec)}")
-        SidebarInfoRow("BPM / NR", "${uiState.bpm} • ${if (rack.noiseRemoveOn) "ON" else "OFF"}")
+        SidebarInfoRow("BPM / FX", "${uiState.bpm} • ${uiState.fxSlots.count { it.enabled }} ON")
 
         HorizontalDivider(color = StudioBorder)
 
-        // Prominent Volume Fader Rack Button (tapping opens floating fader drawer)
-        Text(
-            text = "AUDIO CONTROL",
-            color = StudioOrange,
-            fontWeight = FontWeight.Bold,
-            fontSize = 8.sp,
-            letterSpacing = 1.0.sp
-        )
+        // Master Volume Control (Rotary GAIN & PAN Knobs + Vertical Volume Fader)
+        Text("MASTER CONTROL", color = StudioOrange, fontWeight = FontWeight.Bold, fontSize = 7.5.sp, letterSpacing = 0.9.sp)
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(7.dp))
-                .background(
-                    Brush.horizontalGradient(
-                        listOf(
-                            if (rack.muted) StudioRed.copy(alpha = 0.22f) else StudioOrange.copy(alpha = 0.22f),
-                            Color(0xFF1A1A22)
-                        )
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                StudioRotaryKnob(
+                    value = master.inputGainKnob * 100f,
+                    min = 20f,
+                    max = 200f,
+                    accentColor = StudioOrange,
+                    size = 28.dp,
+                    onValueChange = { onMasterChange(master.copy(inputGainKnob = (it / 100f).coerceIn(0.2f, 2f))) },
+                    onDoubleTapReset = { onMasterChange(master.copy(inputGainKnob = 1f)) }
+                )
+                Text("GAIN", color = StudioMuted, fontSize = 6.sp, fontWeight = FontWeight.Bold)
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                StudioRotaryKnob(
+                    value = master.panKnob * 100f,
+                    min = -100f,
+                    max = 100f,
+                    accentColor = StudioTeal,
+                    size = 28.dp,
+                    onValueChange = { onMasterChange(master.copy(panKnob = (it / 100f).coerceIn(-1f, 1f))) },
+                    onDoubleTapReset = { onMasterChange(master.copy(panKnob = 0f)) }
+                )
+                Text("PAN", color = StudioMuted, fontSize = 6.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().height(92.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MetallicVerticalFader(
+                value = master.volumeLevel,
+                min = 1f,
+                max = 15f,
+                accentColor = if (master.muted) StudioRed else StudioOrange,
+                onValueChange = { onMasterChange(master.copy(volumeLevel = it.coerceIn(1f, 15f))) },
+                onDoubleTapReset = { onMasterChange(master.copy(volumeLevel = 10f)) },
+                modifier = Modifier.width(46.dp).fillMaxHeight()
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    if (master.muted) "MUTED" else "%+.1f dB".format(volDb),
+                    color = if (master.muted) StudioRed else StudioTeal,
+                    fontSize = 9.sp,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (master.muted) StudioRed.copy(alpha = 0.25f) else StudioPanel2)
+                        .border(1.dp, if (master.muted) StudioRed else StudioBorderLight, RoundedCornerShape(5.dp))
+                        .clickable { onMasterChange(master.copy(muted = !master.muted)) }
+                        .padding(vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (master.muted) "UNMUTE" else "MUTE",
+                        color = if (master.muted) StudioRed else StudioText,
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.Bold
                     )
-                )
-                .border(
-                    1.2.dp,
-                    if (rack.muted) StudioRed else StudioOrange,
-                    RoundedCornerShape(7.dp)
-                )
-                .clickable { onOpenFaderPanel() }
-                .padding(horizontal = 8.dp, vertical = 7.dp)
-                .testTag("open_volume_fader_btn"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Icon(
-                    Icons.Filled.LinearScale,
-                    contentDescription = "Open Volume Faders",
-                    tint = if (rack.muted) StudioRed else StudioOrange,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    "VOL FADER",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 8.sp,
-                    letterSpacing = 0.4.sp
-                )
+                }
             }
-            Text(
-                text = if (rack.muted) "MUTE" else "${if (volDb >= 0f) "+" else ""}${"%.1f".format(volDb)}",
-                color = if (rack.muted) StudioRed else StudioOrange,
-                fontFamily = JetBrainsMonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 7.5.sp
-            )
         }
 
-        // Prominent Noise Remove Icon Button
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(7.dp))
-                .background(
-                    if (rack.noiseRemoveOn) StudioTeal.copy(alpha = 0.22f)
-                    else Color(0xFF14181C)
-                )
-                .border(
-                    1.2.dp,
-                    if (rack.noiseRemoveOn) StudioTeal else StudioBorderLight,
-                    RoundedCornerShape(7.dp)
-                )
-                .clickable { onToggleNoiseRemove() }
-                .padding(horizontal = 8.dp, vertical = 7.dp)
-                .testTag("noise_remove_btn"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Icon(
-                    Icons.Filled.AutoFixHigh,
-                    contentDescription = "Noise Remove",
-                    tint = if (rack.noiseRemoveOn) StudioTeal else StudioText,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    "NOISE REMOVE",
-                    color = if (rack.noiseRemoveOn) Color.White else StudioText,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 7.5.sp
-                )
-            }
-            Text(
-                if (rack.noiseRemoveOn) "ON" else "OFF",
-                color = if (rack.noiseRemoveOn) StudioTeal else StudioMuted,
-                fontFamily = JetBrainsMonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 7.5.sp
-            )
-        }
+        HorizontalDivider(color = StudioBorder)
 
-        // Vocal Beautify Quick Icons
+        // FL FX Rack Quick Chain
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Text("FL FX RACK", color = StudioOrange, fontWeight = FontWeight.Bold, fontSize = 7.5.sp, letterSpacing = 0.9.sp)
             Text(
-                text = "VOCAL POLISH",
-                color = StudioPink,
-                fontWeight = FontWeight.Bold,
-                fontSize = 7.5.sp,
-                letterSpacing = 1.0.sp
-            )
-            Text(
-                text = "OPEN →",
+                "+ ADD",
                 color = StudioTeal,
                 fontWeight = FontWeight.Bold,
-                fontSize = 6.8.sp,
+                fontSize = 7.5.sp,
                 modifier = Modifier
-                    .clickable { onOpenVocalStudio() }
-                    .testTag("sidebar_open_vocal")
+                    .clickable { onOpenFxMenu() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
             )
         }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("WARM", Icons.Filled.WbSunny, vocal.on && vocal.warmth >= 55f, StudioOrange, onQuickVocalWarm, Modifier.weight(1f), "vocal_warm_btn")
-            RackMiniButton("CLARITY", Icons.Filled.GraphicEq, vocal.on && vocal.clarity >= 55f, StudioBlue, onQuickVocalClarity, Modifier.weight(1f), "vocal_clarity_btn")
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("DE-ESS", Icons.Filled.AutoAwesome, vocal.on && vocal.deEss >= 55f, StudioViolet, onQuickVocalDeEss, Modifier.weight(1f), "vocal_deess_btn")
-            RackMiniButton("AIR", Icons.Filled.Flare, vocal.on && vocal.air >= 55f, StudioPink, onQuickVocalAir, Modifier.weight(1f), "vocal_air_btn")
-        }
-
-        // FL Studio-style Rack FX Grid (Live toggles)
-        Text(
-            text = "STUDIO RACK FX",
-            color = StudioOrange,
-            fontWeight = FontWeight.Bold,
-            fontSize = 7.5.sp,
-            letterSpacing = 1.0.sp
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("COMP", Icons.Filled.Compress, rack.compressorOn, StudioOrange, onToggleComp, Modifier.weight(1f), "rack_comp_btn")
-            RackMiniButton("LIMIT", Icons.Filled.Shield, rack.limiterOn, StudioMint, onToggleLimiter, Modifier.weight(1f), "rack_limit_btn")
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("BASS+", Icons.Filled.GraphicEq, rack.bassBoostOn, StudioPink, onToggleBassBoost, Modifier.weight(1f), "rack_bass_btn")
-            RackMiniButton("WIDE", Icons.Filled.SurroundSound, rack.stereoEnhanceOn, StudioViolet, onToggleStereoEnhance, Modifier.weight(1f), "rack_wide_btn")
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("MUTE", Icons.AutoMirrored.Filled.VolumeOff, rack.muted, StudioRed, onToggleMute, Modifier.weight(1f), "rack_mute_btn")
-            RackMiniButton("CLEAN", Icons.Filled.CleaningServices, false, StudioTeal, onApplyCleanNoise, Modifier.weight(1f), "rack_clean_btn")
-        }
-
-        // Quick Audio Buffer Tools
-        Text(
-            text = "QUICK TOOLS",
-            color = StudioOrange,
-            fontWeight = FontWeight.Bold,
-            fontSize = 7.5.sp,
-            letterSpacing = 1.0.sp
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("NORM", Icons.Filled.VolumeUp, false, StudioOrange, onNormalizeAudio, Modifier.weight(1f), "rack_norm_btn")
-            RackMiniButton("REV", Icons.Filled.Replay, false, StudioBlue, onReverseAudio, Modifier.weight(1f), "rack_rev_btn")
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            RackMiniButton("FADE IN", Icons.Filled.TrendingUp, false, StudioMint, onFadeIn, Modifier.weight(1f), "rack_fadein_btn")
-            RackMiniButton("FADE OUT", Icons.Filled.TrendingDown, false, StudioPink, onFadeOut, Modifier.weight(1f), "rack_fadeout_btn")
+        if (uiState.fxSlots.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(StudioPanel2)
+                    .border(1.dp, StudioBorder, RoundedCornerShape(5.dp))
+                    .clickable { onOpenFxMenu() }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("TAP TO ADD FX (25)", color = StudioMuted, fontSize = 6.8.sp, fontWeight = FontWeight.Bold)
+            }
+        } else {
+            uiState.fxSlots.take(5).forEach { slot ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (slot.enabled) slot.type.accent.copy(alpha = 0.14f) else StudioPanel2)
+                        .border(1.dp, if (slot.enabled) slot.type.accent.copy(alpha = 0.55f) else StudioBorder, RoundedCornerShape(5.dp))
+                        .clickable { onOpenFxSlot(slot.id) }
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(if (slot.enabled) slot.type.accent else StudioMuted))
+                    Text(
+                        slot.type.displayName,
+                        color = if (slot.enabled) StudioText else StudioMuted,
+                        fontSize = 7.2.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(2.dp))
-        Box(
+        HorizontalDivider(color = StudioBorder)
+
+        // New Project Button
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(4.dp))
-                .background(Color(0xFF222228))
-                .border(1.dp, StudioBorderLight, RoundedCornerShape(4.dp))
+                .clip(RoundedCornerShape(6.dp))
+                .background(StudioPanel2)
+                .border(1.dp, StudioBorderLight, RoundedCornerShape(6.dp))
                 .clickable { onNewProjectClick() }
-                .padding(vertical = 6.dp)
-                .testTag("new_project_button"),
-            contentAlignment = Alignment.Center
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("new_project_btn"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)
         ) {
-            Text(
-                "NEW PROJECT",
-                color = StudioOrange,
-                fontWeight = FontWeight.Bold,
-                fontSize = 8.sp,
-                letterSpacing = 0.6.sp
-            )
+            Icon(Icons.Filled.Replay, contentDescription = "New Project", tint = StudioMuted, modifier = Modifier.size(13.dp))
+            Text("NEW PROJECT", color = StudioMuted, fontSize = 7.2.sp, fontWeight = FontWeight.Bold)
         }
-    }
-}
-
-@Composable
-private fun RackMiniButton(
-    label: String,
-    icon: ImageVector,
-    active: Boolean,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    testTag: String = ""
-) {
-    Column(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (active) accent.copy(alpha = 0.22f) else Color(0xFF14141A))
-            .border(1.dp, if (active) accent else StudioBorderLight.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
-            .clickable { onClick() }
-            .padding(vertical = 5.dp, horizontal = 2.dp)
-            .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (active) accent else StudioText.copy(alpha = 0.85f),
-            modifier = Modifier.size(13.dp)
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = label,
-            color = if (active) accent else StudioText,
-            fontWeight = FontWeight.Bold,
-            fontSize = 6.6.sp,
-            maxLines = 1
-        )
     }
 }
 
@@ -484,12 +399,12 @@ private fun SidebarInfoRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, color = StudioMuted, fontSize = 8.sp, letterSpacing = 0.4.sp)
+        Text(label, color = StudioMuted, fontSize = 7.5.sp, letterSpacing = 0.4.sp)
         Text(
             value,
             color = StudioOrange,
             fontFamily = JetBrainsMonoFontFamily,
-            fontSize = 8.sp,
+            fontSize = 7.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -500,82 +415,48 @@ private fun SidebarInfoRow(label: String, value: String) {
 @Composable
 fun StudioNavRail(
     currentPage: StudioPage,
-    noiseRemoveOn: Boolean,
-    vocalOn: Boolean,
+    activeFxCount: Int,
     onNavigate: (StudioPage) -> Unit,
-    onToggleNoise: () -> Unit,
-    onOpenFaders: () -> Unit,
     onOpenExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier
-            .width(104.dp)
+            .width(56.dp)
             .fillMaxHeight()
-            .verticalScroll(rememberScrollState())
-            .padding(vertical = 4.dp, horizontal = 3.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            "STUDIO",
-            color = StudioMuted,
-            fontSize = 6.5.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.2.sp
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            RailButton("HOME", Icons.Filled.Home, StudioBlue, currentPage == StudioPage.HOME, Color(0xFF0E2942), Color(0xFF091624), { onNavigate(StudioPage.HOME) }, "nav_home_btn")
-            RailButton("EDIT", Icons.Filled.Edit, StudioPink, currentPage == StudioPage.EDIT, Color(0xFF3E1228), Color(0xFF1F0A14), { onNavigate(StudioPage.EDIT) }, "nav_edit_btn")
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            RailButton("VOCAL", Icons.Filled.RecordVoiceOver, StudioOrange, currentPage == StudioPage.VOCAL || vocalOn, Color(0xFF3C200B), Color(0xFF1E1006), { onNavigate(StudioPage.VOCAL) }, "nav_vocal_btn")
-            RailButton("ECHO", Icons.Filled.GraphicEq, StudioTeal, currentPage == StudioPage.ECHO, Color(0xFF0C2E32), Color(0xFF071A1D), { onNavigate(StudioPage.ECHO) }, "nav_echo_btn")
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            RailButton("MIXER", Icons.Filled.Tune, StudioViolet, currentPage == StudioPage.MIXER, Color(0xFF28163E), Color(0xFF140B21), { onNavigate(StudioPage.MIXER) }, "nav_mixer_btn")
-            RailButton("EQ", Icons.Filled.Equalizer, StudioMint, currentPage == StudioPage.EQ, Color(0xFF0E2F26), Color(0xFF081A15), { onNavigate(StudioPage.EQ) }, "nav_eq_btn")
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            RailButton("L / R", Icons.Filled.SwapHoriz, StudioBlue, currentPage == StudioPage.PAN, Color(0xFF11263B), Color(0xFF091522), { onNavigate(StudioPage.PAN) }, "nav_pan_btn")
-            RailButton("NOISE", Icons.Filled.AutoFixHigh, StudioTeal, noiseRemoveOn, Color(0xFF0D2F30), Color(0xFF08191B), onToggleNoise, "nav_noise_btn")
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            RailButton("FADER", Icons.Filled.LinearScale, StudioOrange, false, Color(0xFF2E1E0E), Color(0xFF181007), onOpenFaders, "nav_fader_btn")
-            RailButton("EXPORT", Icons.Filled.Download, StudioPink, false, Color(0xFF351326), Color(0xFF1A0A13), onOpenExport, "nav_export_btn")
-        }
+        NavRailItem(Icons.Filled.Home, "HOME", StudioOrange, currentPage == StudioPage.HOME, false) { onNavigate(StudioPage.HOME) }
+        NavRailItem(Icons.Filled.Edit, "EDIT", StudioOrange, currentPage == StudioPage.EDIT, false) { onNavigate(StudioPage.EDIT) }
+        NavRailItem(Icons.Filled.Equalizer, "FX RACK", StudioTeal, currentPage == StudioPage.FX, activeFxCount > 0) { onNavigate(StudioPage.FX) }
+        NavRailItem(Icons.Filled.Tune, "MIXER", StudioBlue, currentPage == StudioPage.MIXER, false) { onNavigate(StudioPage.MIXER) }
+        NavRailItem(Icons.Filled.Download, "EXPORT", StudioMint, false, false) { onOpenExport() }
     }
 }
 
 @Composable
-private fun RailButton(
-    label: String,
+private fun NavRailItem(
     icon: ImageVector,
+    label: String,
     accent: Color,
     active: Boolean,
-    bgTop: Color,
-    bgBot: Color,
-    onClick: () -> Unit,
-    testTag: String
+    showDot: Boolean,
+    onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
-            .size(width = 46.dp, height = 48.dp)
+            .minimumInteractiveComponentSize()
+            .size(50.dp)
             .clip(RoundedCornerShape(9.dp))
-            .background(
-                if (active) Brush.verticalGradient(listOf(bgTop, bgBot))
-                else Brush.verticalGradient(listOf(Color(0xFF171A23), Color(0xFF101219)))
-            )
-            .border(
-                width = if (active) 1.5.dp else 0.9.dp,
-                color = if (active) accent else accent.copy(alpha = 0.28f),
-                shape = RoundedCornerShape(9.dp)
-            )
+            .background(if (active) accent.copy(alpha = 0.22f) else Color(0xFF14171E))
+            .border(1.dp, if (active) accent else Color(0xFF282E3A), RoundedCornerShape(9.dp))
             .clickable { onClick() }
-            .testTag(testTag),
+            .testTag("nav_${label.lowercase().replace(" ", "_")}"),
         contentAlignment = Alignment.Center
     ) {
-        if (active) {
+        if (showDot) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -593,15 +474,15 @@ private fun RailButton(
                 icon,
                 contentDescription = label,
                 tint = if (active) accent else accent.copy(alpha = 0.85f),
-                modifier = Modifier.size(17.dp)
+                modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 label,
                 color = if (active) Color.White else StudioText.copy(alpha = 0.85f),
                 fontWeight = FontWeight.Bold,
-                fontSize = 6.2.sp,
-                letterSpacing = 0.4.sp,
+                fontSize = 6.sp,
+                letterSpacing = 0.3.sp,
                 maxLines = 1
             )
         }

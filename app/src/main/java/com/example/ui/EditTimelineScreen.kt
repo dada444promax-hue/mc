@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -127,6 +128,7 @@ fun EditTimelineScreen(
     onOpenAddMenu: () -> Unit,
     onCloseAddMenu: () -> Unit,
     onPickClips: () -> Unit,
+    onPickVideo: () -> Unit,
     onRecordToggle: () -> Unit,
     onBpmClick: () -> Unit,
     onPlayPause: () -> Unit,
@@ -136,7 +138,7 @@ fun EditTimelineScreen(
     onCopy: () -> Unit,
     onPaste: () -> Unit,
     onUndo: () -> Unit,
-    onOpenEq: () -> Unit,
+    onOpenFx: () -> Unit,
     onOpenMixer: () -> Unit,
     onClipVolChange: (String, Float) -> Unit,
     modifier: Modifier = Modifier
@@ -656,18 +658,24 @@ fun EditTimelineScreen(
                                     AddMenuOption(
                                         icon = Icons.Filled.MusicNote,
                                         title = "1. AUDIO CLIP",
-                                        subtitle = "Pick audio from device / files",
+                                        subtitle = "MP3, WAV, M4A, AAC, FLAC, OGG",
                                         onClick = { onCloseAddMenu(); onPickClips() }
                                     )
                                     AddMenuOption(
+                                        icon = Icons.Filled.VideoLibrary,
+                                        title = "2. VIDEO TO AUDIO",
+                                        subtitle = "Extract clean audio from any video",
+                                        onClick = { onCloseAddMenu(); onPickVideo() }
+                                    )
+                                    AddMenuOption(
                                         icon = Icons.Filled.Mic,
-                                        title = "2. RECORDING",
+                                        title = "3. RECORDING",
                                         subtitle = "Record from the microphone",
                                         onClick = { onCloseAddMenu(); onRecordToggle() }
                                     )
                                     AddMenuOption(
                                         icon = Icons.Filled.ViewAgenda,
-                                        title = "3. EMPTY TRACK",
+                                        title = "4. EMPTY TRACK",
                                         subtitle = "A new track with no audio",
                                         onClick = { onCloseAddMenu(); onAddTrack() }
                                     )
@@ -758,7 +766,7 @@ fun EditTimelineScreen(
             ToolButton("COPY", Icons.Filled.ContentCopy, onClick = onCopy, testTag = "tool_copy")
             ToolButton("PASTE", Icons.Filled.ContentPaste, onClick = onPaste, testTag = "tool_paste")
             ToolButton("UNDO", Icons.AutoMirrored.Filled.Undo, onClick = onUndo, testTag = "tool_undo")
-            ToolButton("EQ", Icons.Filled.Equalizer, onClick = onOpenEq, testTag = "tool_eq")
+            ToolButton("FX RACK", Icons.Filled.Equalizer, onClick = onOpenFx, testTag = "tool_fx")
             ToolButton("MIXER", Icons.Filled.Tune, onClick = onOpenMixer, testTag = "tool_mixer")
 
             // Clip Volume Slider

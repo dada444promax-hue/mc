@@ -10,11 +10,12 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
-import java.nio.ByteBuffer
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sin
 
 object AudioExporter {
 
@@ -27,12 +28,6 @@ object AudioExporter {
         val fileSizeLabel: String = ""
     )
 
-    /**
-     * Renders and saves edited audio (NO video) in the selected studio format:
-     * - WAV 16-bit PCM (CD lossless)
-     * - WAV 24-bit PCM (Studio Master lossless)
-     * - M4A AAC 256 kbps (High quality compact audio)
-     */
     fun exportEditedAudio(
         context: Context,
         buffer: AudioBuffer,
@@ -40,10 +35,8 @@ object AudioExporter {
         format: AudioExportFormat,
         includeFx: Boolean,
         normalize: Boolean,
-        echoState: EchoFxState,
-        panSettings: PanSettings,
-        masterRack: MasterRackState,
-        vocalState: VocalStudioState,
+        fxSlots: List<FlFxSlot>,
+        masterChannel: MasterChannelState,
         bpm: Int,
         isCancelled: () -> Boolean,
         onProgress: (Progress) -> Unit
@@ -60,13 +53,13 @@ object AudioExporter {
             .take(28)
         val outFileName = "${safeTitle}_${System.currentTimeMillis() % 100000}.${format.ext}"
 
-        val procL = FloatArray(frames)
-        val procR = FloatArray(frames)
+        val procL = try { FloatArray(frames) } catch (_: OutOfMemoryError) { return null }
+        val procR = try { FloatArray(frames) } catch (_: OutOfMemoryError) { return null }
 
         val fftN = 256
         val re = FloatArray(fftN)
         val im = FloatArray(fftN)
-        val win = FloatArray(fftN) { i -> (0.5 - 0.5 * cos(2.0 * Math.PI * i / (fftN - 1))).toFloat() }
+        val win = FloatArray(fftN) { i -> (0.5 - 0.5 * cos(2.0 * PI * i / (fftN - 1))).toFloat() }
         val specBars = FloatArray(48)
 
         fun updateSpectrum(sampleIdx: Int) {
@@ -84,26 +77,20 @@ object AudioExporter {
             }
         }
 
-        // Stage 1: Process audio through Echo FX + Spatial L/R + Master Rack (Noise Remove, Tone, Comp, Width, Vol, Limiter)
-        val fx = EchoFxBus(sr)
-        val panProc = SpatialPanProcessor(sr)
-        val vocalProc = VocalStudioProcessor(sr)
-        val rackProc = MasterRackProcessor(sr)
-        val fxSendScale = (masterRack.fxSend / 100f).coerceIn(0f, 1.5f)
-        val vpPair = FloatArray(2)
+        val rack = FlFxRackProcessor(sr)
         val fxPair = FloatArray(2)
-        val panPair = FloatArray(2)
-        val rackPair = FloatArray(2)
+        val masterGain = if (masterChannel.muted) 0f else levelToGain(masterChannel.volumeLevel) * masterChannel.inputGainKnob
+        val mPan = masterChannel.panKnob.coerceIn(-1f, 1f)
+        val mPanL = cos((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
+        val mPanR = sin((mPan + 1f) * PI.toFloat() * 0.25f) * 1.414f
         val stepChunk = (sr / 15).coerceAtLeast(1024)
 
         for (i in 0 until frames) {
             if (i % stepChunk == 0) {
                 if (isCancelled()) return null
                 val pct = ((i.toLong() * 60L) / frames).toInt().coerceIn(1, 60)
-                val stage = if (includeFx && (masterRack.noiseRemoveOn || vocalState.on)) {
-                    "VOCAL POLISH • FX • NOISE CLEAN"
-                } else if (includeFx) {
-                    "PROCESSING STUDIO FX & RACK"
+                val stage = if (includeFx && fxSlots.any { it.enabled }) {
+                    "RENDERING FL FX RACK (${fxSlots.count { it.enabled }} ON)"
                 } else {
                     "PREPARING CLEAN AUDIO"
                 }
@@ -113,43 +100,28 @@ object AudioExporter {
 
             if (includeFx) {
                 val tSec = i.toDouble() / sr
-                var sigL = buffer.left[i]
-                var sigR = buffer.right[i]
-                if (vocalState.on) {
-                    vocalProc.processStereo(sigL, sigR, vocalState, vpPair)
-                    sigL = vpPair[0]
-                    sigR = vpPair[1]
-                }
-                fx.processFrame(sigL, sigR, echoState, bpm, fxPair)
-                val fxL = sigL + (fxPair[0] - sigL) * fxSendScale
-                val fxR = sigR + (fxPair[1] - sigR) * fxSendScale
-                panProc.processFrame(fxL, fxR, panSettings, tSec, panPair)
-                rackProc.processFrame(panPair[0], panPair[1], masterRack, rackPair)
-                procL[i] = if (masterRack.limiterOn) softLimit(rackPair[0], 0.92f) else rackPair[0].coerceIn(-1f, 1f)
-                procR[i] = if (masterRack.limiterOn) softLimit(rackPair[1], 0.92f) else rackPair[1].coerceIn(-1f, 1f)
+                rack.processFrame(buffer.left[i], buffer.right[i], fxSlots, bpm, tSec, fxPair)
+                procL[i] = softLimit(fxPair[0] * masterGain * mPanL, 0.94f)
+                procR[i] = softLimit(fxPair[1] * masterGain * mPanR, 0.94f)
             } else {
-                procL[i] = buffer.left[i].coerceIn(-1f, 1f)
-                procR[i] = buffer.right[i].coerceIn(-1f, 1f)
+                procL[i] = sanitizeAudio(buffer.left[i]).coerceIn(-1f, 1f)
+                procR[i] = sanitizeAudio(buffer.right[i]).coerceIn(-1f, 1f)
             }
         }
 
         if (isCancelled()) return null
 
         var rendered = AudioBuffer(buffer.id + "_exp", sr, procL, procR)
-
-        // Stage 2: Optional peak normalization (-0.8 dBFS clean loudness)
         if (normalize) {
             onProgress(Progress(68, "NORMALIZING LOUDNESS (-0.8 dB)", dur * 0.7, dur, specBars.toList()))
             rendered = normalizeBuffer(rendered, 0.912f)
         }
 
         if (isCancelled()) return null
-
-        // Stage 3: Encode selected audio format
         onProgress(Progress(78, "ENCODING ${format.label}", dur * 0.85, dur, specBars.toList()))
 
         val tempFile = File(context.cacheDir, outFileName)
-        try {
+        return try {
             val encodedOk = when (format) {
                 AudioExportFormat.WAV_16 -> {
                     tempFile.writeBytes(AudioDecoder.encodeWavBytes(rendered))
@@ -162,7 +134,6 @@ object AudioExporter {
                 AudioExportFormat.M4A_AAC -> {
                     val aacOk = encodeM4aAac(rendered, tempFile, isCancelled)
                     if (!aacOk && !isCancelled()) {
-                        // Graceful fallback to lossless 16-bit WAV
                         val wavName = "${safeTitle}_${System.currentTimeMillis() % 100000}.wav"
                         val wavTemp = File(context.cacheDir, wavName)
                         wavTemp.writeBytes(AudioDecoder.encodeWavBytes(rendered))
@@ -184,15 +155,14 @@ object AudioExporter {
             onProgress(Progress(94, "SAVING TO MUSIC FOLDER", dur * 0.96, dur, specBars.toList(), sizeLabel))
             val savedPath = saveToMusic(context, tempFile, outFileName, format.mimeType)
             onProgress(Progress(100, "AUDIO SAVED • ${format.label}", dur, dur, specBars.toList(), sizeLabel))
-            return savedPath to sizeLabel
+            savedPath to sizeLabel
+        } catch (_: Throwable) {
+            null
         } finally {
-            if (tempFile.exists()) tempFile.delete()
+            try { if (tempFile.exists()) tempFile.delete() } catch (_: Exception) {}
         }
     }
 
-    /**
-     * Audio-only M4A/AAC encoder (256 kbps stereo) using lazy MediaMuxer start to guarantee zero MPEG4Writer errors.
-     */
     private fun encodeM4aAac(buffer: AudioBuffer, outFile: File, isCancelled: () -> Boolean): Boolean {
         val sr = buffer.sampleRate
         val frames = buffer.frameCount
@@ -246,8 +216,8 @@ object AudioExporter {
                         val pts = (cursor.toLong() * 1_000_000L) / sr
                         for (i in 0 until count) {
                             val idx = cursor + i
-                            val l = (buffer.left[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            val r = (buffer.right[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            val l = (sanitizeAudio(buffer.left[idx]).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            val r = (sanitizeAudio(buffer.right[idx]).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                             inBuf.put((l.toInt() and 0xFF).toByte())
                             inBuf.put(((l.toInt() shr 8) and 0xFF).toByte())
                             inBuf.put((r.toInt() and 0xFF).toByte())
@@ -309,7 +279,7 @@ object AudioExporter {
                 muxerStarted = false
             }
             valid && outFile.exists() && outFile.length() > 0L
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         } finally {
             val mx = muxer
